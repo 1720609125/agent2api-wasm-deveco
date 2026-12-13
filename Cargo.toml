@@ -1,0 +1,15 @@
+[package]
+name = "agent2api-wasm-deveco"
+version = "0.0.8"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 发布形态：直接依赖 SDK 仓库；本地联调可换成 path = "../Agent2Providers/wasm/sdk"
+agent2api-wasm-sdk = { git = "https://github.com/ProvidersPlugin/Agent2Providers", package = "agent2api-wasm-sdk" }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"

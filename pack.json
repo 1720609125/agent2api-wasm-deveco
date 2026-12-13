@@ -1,0 +1,20 @@
+{
+ "id": "agent2api-wasm-deveco",
+ "name": "DevEco Code",
+ "description": "DevEco Code（华为 codeGenie MaaS）测试插卡：华为账号网页登录（可粘贴回调地址）、JWT 自动续期或一次性 access。",
+ "version": "0.0.14",
+ "protocol": 1,
+ "license": "MIT",
+ "providers": [
+  {
+   "id": "deveco",
+   "label": "DevEco Code",
+   "order": 120,
+   "default_enabled": true
+  }
+ ],
+ "entry": {
+  "wasm32-unknown-unknown": "deveco.wasm"
+ },
+ "icons": "assets"
+}

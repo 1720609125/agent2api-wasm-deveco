@@ -1,0 +1,23 @@
+{
+ "abi": 1,
+ "verified": false,
+ "requires": [
+  "http.v1",
+  "http.timeout.v1",
+  "accounts.cas.v1",
+  "accounts.identity.v1",
+  "catalog.v1",
+  "chat.stream.v1",
+  "login.forms.v1",
+  "clock.v1",
+  "errors.v1",
+  "state.v1",
+  "random.v1",
+  "login.interaction.v1"
+ ],
+ "origins": [
+  "https://cn.devecostudio.huawei.com"
+ ],
+ "memory_mib": 128,
+ "concurrency": 4
+}
