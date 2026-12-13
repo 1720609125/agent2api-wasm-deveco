@@ -20,6 +20,8 @@ agent2api-wasm-deveco-0.0.14-wasm32-unknown-unknown.zip
 
 本地安装：插件 → 更多 → 从文件安装。
 
+Gitee 独立仓库：https://gitee.com/agentmax/agent2api-plugin-deveco
+
 国内网络可订阅 Gitee 自定义插件源（已收录本插件）：
 
 ```text
