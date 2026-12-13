@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.14-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.19-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -28,6 +28,13 @@ Gitee 独立仓库：https://gitee.com/agentmax/agent2api-wasm-deveco
 https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 ```
 
+## 功能
+
+- **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段。
+- **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
+- **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
+- **登录**：华为账号网页登录（可粘贴回调地址）、粘贴 JWT 自动续期、粘贴一次性 access。
+
 ## 模型
 
 | 模型 ID | 上下文 | 输出 | 输入 | 工具调用 |
@@ -36,7 +43,26 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 | `GLM-5.3`（别名 `GLM-5.3-DevEco`） | 170,000 | 32,000 | 文本 | 支持 |
 | `Qwen3_5_397B_A17B_w8a8_single`（别名 `Qwen3.5-397B-DevEco`） | 32,768 | 8,192 | 文本 / 图片 | 不支持 |
 
-模型目录会在登录后请求 `GET /codeGenie/modelConfig` 动态刷新；失败时回退到以上三条。
+模型目录请求 `GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`，以服务端实际返回为准。
+
+## 额度
+
+`usage.query` 调用：
+
+```text
+POST https://cn.devecostudio.huawei.com/sse/codeGenie/queryUsageQuota
+Authorization: Bearer <access>
+Content-Type: application/json
+Chat-Id: <32 位无连字符 UUID>
+lang: en
+
+{}
+```
+
+- 用 access token，不能直接用 JWT：JWT 过长会触发网关 header 1000 字符限制。
+- 返回 `userHourly.enabled` 时按 24 小时窗口展示；`periodHours` 作为有效期，`nextResetTime` 转成 `resetsAt` 毫秒时间戳供界面显示倒计时。
+- 官方响应里的 `usage` 是按模型名展开的 map，但各条目数值相同，是账号级共享池，不是每个模型各一份。
+- 实测当前测试账号返回 `total=500000000`、`remaining=499884054`、`used=115946`；额度以接口实时返回为准。
 
 ## 登录
 
@@ -79,6 +105,7 @@ User-Agent: deveco/0.2.6
 - 模型只放 body 的 `model` 字段，**路径不带模型段**；带 `/v2/<model>/...` 会 404。
 - 续期：`GET /authrouter/auth/api/jwToken/check`（头 `refresh`、`jwtToken`），POST 会 401 / `124002`。
 - 模型目录：`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`。
+- 额度：`POST /sse/codeGenie/queryUsageQuota`。
 
 ## 编译
 
@@ -93,7 +120,7 @@ bash tools/build.sh
 
 | 文件 | 作用 |
 |---|---|
-| `src/lib.rs` | WASM 插件：manifest、登录、续期、模型目录、SSE 透传 |
+| `src/lib.rs` | WASM 插件：manifest、登录、续期、模型目录、额度、SSE 透传 |
 | `pack.json` / `wasm.json` | Agent2API 清单与能力声明 |
 | `assets/logo.png` | 官方 DevEco Code 图标 |
 | `tools/decrypt-token.mjs` | 解密官方 TUI 的 `token.enc` / `auth.json` |
@@ -104,8 +131,9 @@ bash tools/build.sh
 ## 风险
 
 - 华为账号私有通道，非官方客户端；TLS / 出口 IP / 行为节奏仍可能与官方不同。
-- 免费额度约 50 次/分钟/账号，高峰可能排队。
-- 不做多账号轮换、不做额度/签到；`verified` 保持 `false`。
+- 官方文章写的是单账号每分钟 50 次请求；高峰可能排队。
+- 不做签到、不做多账号自动轮换；`verified` 保持 `false`。
+- 额度是账号级共享池，不是每模型独立额度。
 
 ## License
 

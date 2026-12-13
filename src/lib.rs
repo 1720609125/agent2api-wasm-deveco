@@ -30,11 +30,15 @@ const LABEL: &str = "DevEco Code";
 const MAAS: &str = "https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2";
 const JWT_CHECK: &str = "https://cn.devecostudio.huawei.com/authrouter/auth/api/jwToken/check";
 const TEMP_CHECK: &str = "https://cn.devecostudio.huawei.com/authrouter/auth/api/temptoken/check";
+const USAGE_QUOTA: &str = "https://cn.devecostudio.huawei.com/sse/codeGenie/queryUsageQuota";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const ORIGIN: &str = "https://cn.devecostudio.huawei.com";
 /// 网页登录用 DevEco Studio 的 IDE appid：它的回跳是 GET，tempToken 在地址栏里。
 const WEB_APPID: &str = "1004";
 const LOGIN_KEY: &str = "deveco.web";
+const MODELS_KEY: &str = "deveco.models";
+/// 模型目录缓存一天；添加账号后的第一次 `models.list` 会自动拉远程目录。
+const MODELS_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const LOGIN_TTL_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_MODEL: &str = "GLM-5.3-DevEco";
 const UPSTREAM_MODELS: [(&str, &str); 3] = [
@@ -120,6 +124,75 @@ fn fetch_models(access: &str) -> Result<(Vec<Value>, i64)> {
     Ok((models, sdk::now()))
 }
 
+/// 读当前账号的模型缓存（账号作用域）。没有账号或缓存过期时返回 None。
+fn cached_models() -> Option<(Vec<Value>, i64)> {
+    let snapshot = sdk::state::get(Scope::Account, MODELS_KEY, 1).ok()?;
+    if !snapshot.compatible {
+        return None;
+    }
+    let refreshed_at = snapshot.value["refreshed_at"].as_i64().unwrap_or(0);
+    if refreshed_at <= 0 || sdk::now().saturating_sub(refreshed_at) > MODELS_TTL_MS {
+        return None;
+    }
+    let models = snapshot.value["models"]
+        .as_array()?
+        .iter()
+        .filter(|model| model["id"].as_str().is_some_and(|id| !id.is_empty()))
+        .cloned()
+        .collect::<Vec<_>>();
+    (!models.is_empty()).then_some((models, refreshed_at))
+}
+
+fn remember_models(models: &[Value], refreshed_at: i64) {
+    if models.is_empty() {
+        return;
+    }
+    let Ok(snapshot) = sdk::state::get(Scope::Account, MODELS_KEY, 1) else {
+        return;
+    };
+    let _ = sdk::state::compare_exchange(
+        Scope::Account,
+        MODELS_KEY,
+        1,
+        snapshot.revision,
+        json!({ "models": models, "refreshed_at": refreshed_at }),
+        7 * 24 * 60 * 60 * 1000,
+    );
+}
+
+fn model_payload(models: Vec<Value>, refreshed_at: i64, remote: bool) -> Value {
+    let count = models.len();
+    json!({
+        "models": models,
+        "refreshed": remote,
+        "count": count,
+        "meta": { "remote": remote, "refreshed_at": refreshed_at }
+    })
+}
+
+/// 添加账号后宿主第一次取模型清单时自动拉远程目录；失败不阻断账号添加。
+fn load_models() -> Value {
+    if let Some((models, refreshed_at)) = cached_models() {
+        return model_payload(models, refreshed_at, true);
+    }
+    match ensure(false).and_then(|access| fetch_models(&access)) {
+        Ok((models, refreshed_at)) => {
+            remember_models(&models, refreshed_at);
+            model_payload(models, refreshed_at, true)
+        }
+        Err(error) => {
+            let models = default_models();
+            json!({
+                "models": models,
+                "refreshed": false,
+                "count": models.len(),
+                "message": format!("自动获取模型失败，已保留内置清单：{}", error.message),
+                "meta": { "remote": false, "refreshed_at": 0 }
+            })
+        }
+    }
+}
+
 fn metadata() -> Value {
     use sdk::error_rules::{attach, class};
     let meta = json!({
@@ -128,7 +201,7 @@ fn metadata() -> Value {
         "order": 120,
         "capabilities": {
             "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
-            "usage": false, "checkin": false, "claims": false, "web_login": true,
+            "usage": true, "checkin": false, "claims": false, "web_login": true,
             "sse_model_rewrite": false, "sse_strip_newline_chunks": false,
             "anonymous_default_session": false, "system_proxy_when_unset": false,
             "refresh_uses_account": true, "supports_default_model": true,
@@ -153,7 +226,7 @@ fn metadata() -> Value {
         "account_features": {
             "identifier": ["uid"],
             "long_lived": false,
-            "usage": false
+            "usage": true
         },
         "default_models": default_models()
     });
@@ -404,6 +477,183 @@ fn ensure(force: bool) -> Result<String> {
         return access_token(&sdk::account()?["secret"]);
     }
     access_token(&secret)
+}
+
+/// 从额度响应里取一组同池读数。官方返回的 `usage` 是按模型名展开的 map，
+/// 但每个条目数值相同（账号级共享池），所以取第一条有效记录即可。
+fn quota_numbers(window: &Value) -> Option<(f64, f64, f64)> {
+    let usage = window["usage"].as_object()?;
+    for value in usage.values() {
+        let Some(total) = value["total"].as_f64().filter(|n| n.is_finite()) else {
+            continue;
+        };
+        let Some(used) = value["used"].as_f64().filter(|n| n.is_finite()) else {
+            continue;
+        };
+        let remaining = value["remaining"]
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .unwrap_or_else(|| (total - used).max(0.0));
+        return Some((total, used, remaining.max(0.0)));
+    }
+    None
+}
+
+fn amount_text(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// `nextResetTime` 是华为返回的北京时间 `YYYY-MM-DD HH:MM:SS`；
+/// 转成宿主额度卡片使用的毫秒时间戳（UTC epoch）。
+fn reset_millis(text: &str) -> Option<i64> {
+    let parts = text
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .map(str::parse::<i64>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
+    if parts.len() != 6 {
+        return None;
+    }
+    let (year, month, day, hour, minute, second) =
+        (parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
+    if !(1970..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+    {
+        return None;
+    }
+    // Howard Hinnant 的 days_from_civil：先把公历日期换成 UTC 天数。
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = if adjusted_year >= 0 { adjusted_year } else { adjusted_year - 399 } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146097 + day_of_era - 719468;
+    // 华为的 nextResetTime 是北京时间，减 8 小时得到 UTC 时间戳。
+    let seconds = days * 86400 + hour * 3600 + minute * 60 + second - 8 * 3600;
+    Some(seconds * 1000)
+}
+
+/// `usage.query`：复用账号的 access，读取 DevEco 的 24 小时共享额度。
+/// 注意不能用 JWT 直接查：JWT 太长，网关会在 header 1000 字符处拒绝。
+fn usage_report() -> Result<Value> {
+    let access = ensure(false)?;
+    let chat_id = random_hex(16)?;
+    let headers = json!({
+        "accept": "application/json",
+        "content-type": "application/json",
+        "authorization": format!("Bearer {access}"),
+        "lang": "en",
+        "Chat-Id": chat_id,
+        "user-agent": CHAT_UA
+    });
+    let response = http::open("POST", USAGE_QUOTA, headers, Some(&json!({}))).map_err(transport)?;
+    let status = response.status;
+    let bytes = response.bytes(MAX_ERROR_BYTES).map_err(transport)?;
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        Error::http(502, "DevEco 额度接口没有返回 JSON").with_code("deveco_usage_query")
+    })?;
+    if matches!(status, 401 | 403) {
+        return Err(Error::http(401, "DevEco Code 拒绝了令牌，请重新登录")
+            .with_code("deveco_token_rejected"));
+    }
+    if !(200..300).contains(&status) {
+        let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
+        return Err(Error::http(502, format!("DevEco 额度接口返回 HTTP {status}: {snippet}"))
+            .with_code("deveco_usage_query"));
+    }
+    if body["code"].as_i64().is_some_and(|code| code != 200) {
+        let message = body["message"]
+            .as_str()
+            .or_else(|| body["errorMsg"].as_str())
+            .unwrap_or("未知错误");
+        return Err(Error::http(502, format!("DevEco 额度接口返回：{message}"))
+            .with_code("deveco_usage_query"));
+    }
+    let data = &body["data"];
+    for (key, window, label) in [
+        ("userHourly", "daily", "今日额度"),
+        ("userWeekly", "weekly", "本周额度"),
+        ("userMonthly", "monthly", "本月额度"),
+    ] {
+        if data[key]["enabled"] != true {
+            continue;
+        }
+        let Some((total, used, remaining)) = quota_numbers(&data[key]) else {
+            continue;
+        };
+        let percent = (total > 0.0)
+            .then(|| ((remaining / total) * 10000.0).round() / 100.0)
+            .map(|value| value.clamp(0.0, 100.0));
+        let reset = data[key]["nextResetTime"].as_str().unwrap_or("");
+        let reset_at = reset_millis(reset);
+        let period_hours = data[key]["periodHours"].as_i64().unwrap_or(0);
+        let headline = format!("剩 {} / {}", amount_text(remaining), amount_text(total));
+        let validity = (period_hours > 0).then(|| format!("有效期 {period_hours} 小时"));
+        let view = validity
+            .as_ref()
+            .map(|validity| format!("{validity} · {headline}"))
+            .unwrap_or_else(|| headline.clone());
+        let window_label = validity
+            .as_ref()
+            .map(|validity| format!("{label} · {validity}"))
+            .unwrap_or_else(|| label.to_string());
+        return Ok(json!({
+            "provider": PROVIDER,
+            "unit": "Token",
+            "available": remaining,
+            "totalLeft": remaining,
+            "balance": remaining,
+            "total": total,
+            "limit": total,
+            "used": used,
+            "until": reset,
+            "periodHours": period_hours,
+            "availableView": headline,
+            "windows": [{
+                "key": key,
+                "label": window_label,
+                "group": "",
+                "window": window,
+                "periodHours": period_hours,
+                "remainingPercent": percent,
+                "remaining": remaining,
+                "resetsAt": reset_at,
+                "view": view,
+                "unlimited": false
+            }],
+            "credits": [{
+                "id": key,
+                "name": label,
+                "remain": remaining,
+                "total": total,
+                "used": used,
+                "unit": "Token",
+                "remainingPercent": percent,
+                "daily": true
+            }],
+            "quotaSources": [{
+                "id": "account",
+                "label": "DevEco Code 每日额度",
+                "provider": PROVIDER,
+                "unit": "Token",
+                "remaining": remaining,
+                "total": total,
+                "used": used,
+                "resetsAt": reset_at
+            }]
+        }));
+    }
+    Err(Error::http(502, "DevEco 额度接口没有启用的额度窗口").with_code("deveco_usage_empty"))
 }
 
 /// 稳定会话键：system + 第一条 user 文本，sha256 截 32 hex（网关限制 Session-Id ≤32）。
@@ -1016,6 +1266,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 .unwrap_or(&access_token(&params["secret"])?)
         ))),
         "token.ensure" => Ok(json!(ensure(false)?)),
+        "usage.query" => usage_report(),
         "token.refresh" => Ok(json!(ensure(true)?)),
         "token.expiring" => {
             let secret = &sdk::account()?["secret"];
@@ -1026,29 +1277,23 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             let age = sdk::now().saturating_sub(secret["rotatedAt"].as_i64().unwrap_or(0));
             Ok(json!(has_jwt && age >= ACCESS_TTL_MS - ACCESS_LEAD_MS))
         }
-        "models.list" => Ok(json!({
-            "models": default_models(),
-            "meta": { "remote": false, "refreshed_at": 0 }
-        })),
+        "models.list" => Ok(load_models()),
         "models.refresh" => {
             // 宿主按 ModelsRefreshResult 反序列化，顶层必须有 refreshed。
             match ensure(false).and_then(|access| fetch_models(&access)) {
                 Ok((models, refreshed_at)) => {
-                    let count = models.len();
-                    Ok(json!({
-                        "models": models,
-                        "refreshed": true,
-                        "count": count,
-                        "meta": { "remote": true, "refreshed_at": refreshed_at }
-                    }))
+                    remember_models(&models, refreshed_at);
+                    Ok(model_payload(models, refreshed_at, true))
                 }
                 Err(error) => {
                     let models = default_models();
+                    let count = models.len();
                     Ok(json!({
                         "models": models,
                         "refreshed": false,
-                        "count": models.len(),
-                        "message": format!("DevEco 目录刷新失败，已保留内置清单：{}", error.message)
+                        "count": count,
+                        "message": format!("DevEco 目录刷新失败，已保留内置清单：{}", error.message),
+                        "meta": { "remote": false, "refreshed_at": 0 }
                     }))
                 }
             }
@@ -1075,5 +1320,15 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "reasoning_patch" => Ok(json!({ "action": "skip", "reason": "透传客户端已有的思考参数" })),
         "images.capabilities" => Ok(json!({ "generation": false, "editing": false })),
         _ => Err(Error::unsupported()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reset_millis;
+
+    #[test]
+    fn reset_time_converts_beijing_midnight() {
+        assert_eq!(reset_millis("2026-12-14 00:00:00"), Some(1797177600000));
     }
 }
