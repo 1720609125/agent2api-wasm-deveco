@@ -15,9 +15,13 @@
 //   --port 10101     指定端口（默认 10101，占用时自动顺延）
 //   --appid 1008     DevEco Code；DevEco Studio 是 1001
 //   --keep           成功后继续等下一次（默认成功即退出）
+//   --no-open        不自动打开浏览器（默认会自动用系统默认浏览器打开授权页）
+//
+// 默认行为：启动即自动打开授权页；登录成功时把 jwtToken 自动复制到剪贴板。
 
 import http from "node:http";
 import crypto from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 
 const ORIGIN = "https://cn.devecostudio.huawei.com";
 const args = process.argv.slice(2);
@@ -27,6 +31,7 @@ const opt = (name, fallback) => {
 };
 const APPID = opt("appid", "1008");
 const KEEP = args.includes("--keep");
+const NO_OPEN = args.includes("--no-open");
 const startPort = Number(opt("port", "10101"));
 
 const hex = (n) => crypto.randomBytes(n).toString("hex");
@@ -100,14 +105,44 @@ async function jwtToTokens(jwt) {
   return body.userInfo;
 }
 
+// 用系统默认浏览器打开授权页。URL 直接作为子进程的参数传递，
+// 不拼接 cmd/sh 字符串，避免 URL 里的 `&` 被 shell 当成分隔符。
+function openBrowser(url) {
+  try {
+    if (process.platform === "win32") {
+      spawn("rundll32", ["url.dll,FileProtocolHandler", url], { detached: true, stdio: "ignore" }).unref();
+    } else if (process.platform === "darwin") {
+      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 把 jwtToken 放进剪贴板，方便直接到面板粘贴（仅 Windows 有 clip）。
+function copyToClipboard(text) {
+  if (process.platform !== "win32") return false;
+  try {
+    return spawnSync("clip", [], { input: text }).status === 0;
+  } catch {
+    return false;
+  }
+}
+
 function report(jwt, info) {
+  const copied = copyToClipboard(jwt);
   console.log("\n================ 登录成功 ================");
   console.log(`账号      : ${info.name || "-"}（realName=${info.realName}，地区=${info.nationalCode || "-"}）`);
-  console.log(`access    : ${info.accessToken}`);
-  console.log(`refresh   : ${info.refreshToken || "-"}`);
   console.log(`jwtToken  : ${jwt}`);
-  console.log("\n把上面这行 jwtToken 粘到 Agent2API → 添加账号 → DevEco Code →");
-  console.log("「粘贴 DevEco 登录 JWT（可自动续期）」。之后不用再跑这个脚本。");
+  if (copied) {
+    console.log("\n已复制到剪贴板：到 Agent2API → 添加账号 → DevEco Code →「粘贴 DevEco 登录 JWT（可自动续期）」里 Ctrl+V。");
+  } else {
+    console.log("\n把上面这行 jwtToken 粘到 Agent2API → 添加账号 → DevEco Code →「粘贴 DevEco 登录 JWT（可自动续期）」。");
+  }
+  console.log("之后不用再跑这个脚本，插件会自己续 access。");
   console.log("==========================================\n");
 }
 
@@ -163,9 +198,17 @@ server.on("listening", () => {
   const code = hex(16);
   const url = `${ORIGIN}/console/DevEcoIDE/apply?port=${port}&appid=${APPID}&code=${code}`;
   console.log(`\n本机回调已监听：http://127.0.0.1:${port}/callback`);
-  console.log("在浏览器里打开下面这条，登录华为账号并点「允许」：\n");
-  console.log(url);
-  console.log("\n浏览器显示「登录完成」后，这里会打印 jwtToken。Ctrl+C 可随时退出。\n");
+  if (NO_OPEN) {
+    console.log("在浏览器里打开下面这条，登录华为账号并点「允许」：\n");
+    console.log(url);
+  } else if (openBrowser(url)) {
+    console.log("已用默认浏览器打开授权页——登录华为账号并点「允许」即可（没弹出就手动开下面这条）：\n");
+    console.log(url);
+  } else {
+    console.log("在浏览器里打开下面这条，登录华为账号并点「允许」：\n");
+    console.log(url);
+  }
+  console.log("\n浏览器显示「登录完成」后，这里会打印 jwtToken，并自动复制到剪贴板。Ctrl+C 可随时退出。\n");
 });
 
 server.listen(port, "127.0.0.1");
