@@ -1,0 +1,2 @@
+# cmd.exe 把 LF-only 的 .cmd 与多字节中文混读时会解析错乱；强制 CRLF。
+*.cmd text eol=crlf
