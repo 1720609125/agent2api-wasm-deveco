@@ -396,10 +396,17 @@ fn normalize(params: &Value) -> Result<Value> {
     if source["kind"].as_str() != Some("manual") {
         return Err(Error::http(400, "这个测试版只支持粘贴令牌"));
     }
+    // 面板按登录方式提交时字段在 `source.payload.inputs` 下（`methodIndex` 标记走表单），
+    // 直连/旧版则平铺在 `source.payload`。两种形状都接受。
     let payload = &source["payload"];
+    let fields = if payload.get("methodIndex").is_some() {
+        payload.get("inputs").unwrap_or(payload)
+    } else {
+        payload
+    };
     let raw = ["jwtToken", "jwt", "accessToken", "access", "token"]
         .iter()
-        .find_map(|key| payload[*key].as_str().filter(|v| !v.trim().is_empty()))
+        .find_map(|key| fields[*key].as_str().filter(|v| !v.trim().is_empty()))
         .ok_or_else(|| Error::http(400, "请粘贴 DevEco 的 JWT 或 access token"))?;
     let token = from_text(raw)?;
 
