@@ -87,9 +87,18 @@ async function temptokenToJwt(tempToken) {
 }
 
 async function jwtToTokens(jwt) {
+  // 这个端点必须用 GET：用 POST 会返回误导性的 124002「用户修改的审核状态非法」。
   const res = await fetch(`${ORIGIN}/authrouter/auth/api/jwToken/check`, {
-    method: "POST",
-    headers: { accept: "application/json", refresh: "false", jwtToken: jwt },
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      "accept-language": "zh-CN",
+      lang: "zh-CN",
+      refresh: "false",
+      jwtToken: jwt,
+      "user-agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    },
   });
   const body = await res.json().catch(() => ({}) );
   if (!body?.status || !body?.userInfo?.accessToken) {

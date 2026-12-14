@@ -27,7 +27,7 @@ CLI 的登录/续期代码里，三个端点挂在同一个 console 网关：
 |---|---|---|---|
 | `/authrouter/auth/api/temptoken` | GET | 头 `Ide-Port: <port>` | 页面侧用**浏览器会话 Cookie**换 tempToken；插件拿不到 Cookie，用不了 |
 | `/authrouter/auth/api/temptoken/check` | GET | query `tempToken`、`site=CN`、`version=1.0.0`、`appid=1008` | tempToken → JWT。**只接受 `Accept: */*`**，给 `application/json` 直接 406 |
-| `/authrouter/auth/api/jwToken/check` | POST | 头 `refresh: false\|true`、`jwtToken: <jwt>` | JWT → `{status, userInfo:{accessToken, refreshToken, nationalCode, realName}}`；`refresh:true` 顺带续期 |
+| `/authrouter/auth/api/jwToken/check` | GET | 头 `refresh: false\|true`、`jwtToken: <jwt>` | JWT → `{status, userInfo:{accessToken, refreshToken, nationalCode, realName}}`；`refresh:true` 顺带续期。**必须 GET**，POST 会回误导性的 124002（见下文「0.0.9 的两个实锤修正」） |
 
 CLI 侧的原始实现（`deveco.exe` 内）：
 
