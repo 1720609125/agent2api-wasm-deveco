@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.19-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.20-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -33,7 +33,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 - **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段。
 - **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
 - **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
-- **登录**：华为账号网页登录（可粘贴回调地址）、粘贴 JWT 自动续期、粘贴一次性 access。
+- **登录**：华为账号网页登录（可粘贴回调地址）、**导入凭据文件**（明文 JSON / 密文配置包）、粘贴 JWT 自动续期、粘贴一次性 access。
 
 ## 模型
 
@@ -83,6 +83,21 @@ node tools/decrypt-token.mjs --dir "$env:USERPROFILE\.config\deveco" --json
 
 把输出里的 `jwtToken` 粘进 Agent2API 的“粘贴 DevEco 登录 JWT”。插件会 `GET jwToken/check` 换 access 并在过期前续期。
 
+### 导入凭据文件
+
+添加账号时选「导入凭据文件」，可以**选择文件**，也可以直接把内容粘进输入框。支持两种文件：
+
+1. **明文 JSON**：`node tools/decrypt-token.mjs --json > deveco-credential.json`，字段为 `jwtToken` / `accessToken` / `refreshToken`；
+2. **密文配置包**（推荐，磁盘上不落明文令牌）：
+
+```powershell
+node tools/decrypt-token.mjs --bundle deveco-credential.bundle.json
+```
+
+配置包里是官方 `deveco-code/v1/config` 的 `kek` / `token.dek` / `token.enc` / `auth.json` 密文，插件在本地用 AES-256-GCM 逐层解开。带 `jwtToken` 时自动续期；只有 `access` 时按一次性账号导入（约 30 分钟）。
+
+文件通道只收文本（≤256 KiB），不支持二进制；官方加密的 `auth.json` 单独导入解不开，会提示改用 `--bundle`。
+
 ### 备选：粘贴 access token
 
 只适合临时验证。没有续期凭据，约 30 分钟后失效。
@@ -123,7 +138,7 @@ bash tools/build.sh
 | `src/lib.rs` | WASM 插件：manifest、登录、续期、模型目录、额度、SSE 透传 |
 | `pack.json` / `wasm.json` | Agent2API 清单与能力声明 |
 | `assets/logo.png` | 官方 DevEco Code 图标 |
-| `tools/decrypt-token.mjs` | 解密官方 TUI 的 `token.enc` / `auth.json` |
+| `tools/decrypt-token.mjs` | 解密官方 TUI 的 `token.enc` / `auth.json`；`--bundle` 生成可导入的密文配置包 |
 | `tools/login-helper.mjs` | 本机 10101 收 1008 POST 回调的零依赖助手 |
 | `tools/build.sh` | 编译 + 打包 |
 | `FINDINGS.md` | 逆向记录与实测结论 |

@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 
 sdk::export_provider!(handle);
 
+mod import;
+
 const PROVIDER: &str = "deveco";
 const LABEL: &str = "DevEco Code";
 const MAAS: &str = "https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2";
@@ -261,10 +263,6 @@ fn model_segment(raw: &str) -> Result<String> {
     Ok(model.to_string())
 }
 
-fn jwt_like(value: &str) -> bool {
-    value.split('.').count() == 3 && value.starts_with("ey")
-}
-
 fn access_token(secret: &Value) -> Result<String> {
     let token = secret["access"]
         .as_str()
@@ -291,32 +289,6 @@ fn tail(token: &str) -> String {
 
 fn identity_of(value: &str) -> String {
     format!("deveco-{}", &format!("{:x}", Sha256::digest(value.as_bytes()))[..16])
-}
-
-fn from_text(content: &str) -> Result<String> {
-    let trimmed = content.trim().trim_start_matches('\u{feff}').trim();
-    if trimmed.len() > 16 * 1024 {
-        return Err(Error::http(400, "粘贴的内容过长"));
-    }
-    if trimmed.starts_with('{') {
-        let value: Value = serde_json::from_str(trimmed)
-            .map_err(|_| Error::http(400, "令牌 JSON 格式无效"))?;
-        for key in ["jwtToken", "jwt", "access", "accessToken", "access_token", "token"] {
-            if let Some(token) = value[key].as_str().map(str::trim).filter(|v| !v.is_empty()) {
-                return Ok(token.to_string());
-            }
-        }
-        return Err(Error::http(400, "令牌 JSON 里没有 jwtToken / access 字段"));
-    }
-    let stripped = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-        .unwrap_or(trimmed)
-        .trim();
-    if stripped.is_empty() {
-        return Err(Error::http(400, "没有读取到令牌"));
-    }
-    Ok(stripped.to_string())
 }
 
 /// 拿 JWT 换一对新令牌。refresh=true 时由服务端顺带续期 JWT 自身。
@@ -393,25 +365,82 @@ fn transport(error: Error) -> Error {
 
 fn normalize(params: &Value) -> Result<Value> {
     let source = &params["source"];
-    if source["kind"].as_str() != Some("manual") {
-        return Err(Error::http(400, "这个测试版只支持粘贴令牌"));
-    }
-    let payload = &source["payload"];
-    let raw = ["jwtToken", "jwt", "accessToken", "access", "token"]
-        .iter()
-        .find_map(|key| payload[*key].as_str().filter(|v| !v.trim().is_empty()))
-        .ok_or_else(|| Error::http(400, "请粘贴 DevEco 的 JWT 或 access token"))?;
-    let token = from_text(raw)?;
+    let imported = match source["kind"].as_str() {
+        Some("manual") => {
+            let payload = &source["payload"];
+            let raw = [
+                "credentialJson",
+                "jwtToken",
+                "jwt",
+                "accessToken",
+                "access",
+                "token",
+                "credential",
+            ]
+            .iter()
+            .find_map(|key| payload[*key].as_str().filter(|value| !value.trim().is_empty()))
+            .ok_or_else(|| {
+                Error::http(400, "请粘贴 DevEco 的 jwtToken、access token 或凭据文件内容")
+            })?;
+            import::from_text(raw)
+        }
+        Some("file_text") => import::from_text(source["content"].as_str().unwrap_or("")),
+        Some("file_base64") => Err(Error::http(
+            400,
+            "DevEco Code 只接受文本凭据文件（JSON / txt），不支持二进制文件",
+        )),
+        _ => Err(Error::http(400, "DevEco Code 不支持这种导入方式")
+            .with_code("deveco_import_unsupported")),
+    }?;
+    build_account(imported, params["name"].as_str())
+}
 
-    let secret = if jwt_like(&token) {
-        let mut entry = exchange(&token, false)?;
-        entry["name"] = json!(format!("{LABEL} {}", tail(&token)));
-        entry
+fn build_account(imported: import::Imported, preferred: Option<&str>) -> Result<Value> {
+    let preferred = preferred.map(str::trim).filter(|name| !name.is_empty());
+    let identity_source = imported
+        .jwt
+        .as_deref()
+        .or(imported.access.as_deref())
+        .ok_or_else(|| Error::http(400, "凭据文件里没有可用的令牌"))?;
+    let default_name = format!("{LABEL} {}", tail(identity_source));
+    let name = preferred.unwrap_or(&default_name).to_string();
+
+    let secret = if let Some(jwt) = imported.jwt.as_deref() {
+        match exchange(jwt, false) {
+            Ok(mut entry) => {
+                if entry["refreshToken"].as_str().unwrap_or("").is_empty() {
+                    if let Some(refresh) = imported.refresh.as_deref() {
+                        entry["refreshToken"] = json!(refresh);
+                    }
+                }
+                entry["name"] = json!(name);
+                entry
+            }
+            // JWT 过期但文件里还有 access：先按一次性账号导入，至少能马上对话。
+            Err(error) => match imported.access.as_deref() {
+                Some(access) if !access.is_empty() => json!({
+                    "access": access,
+                    "name": name,
+                    "refreshToken": imported.refresh,
+                    "rotatedAt": sdk::now()
+                }),
+                _ => return Err(error),
+            },
+        }
     } else {
-        json!({ "access": token, "name": format!("{LABEL} {}", tail(&token)) })
+        let access = imported
+            .access
+            .as_deref()
+            .ok_or_else(|| Error::http(400, "凭据文件里没有可用的令牌"))?;
+        json!({
+            "access": access,
+            "name": name,
+            "refreshToken": imported.refresh,
+            "rotatedAt": sdk::now()
+        })
     };
     Ok(json!({
-        "identity": identity_of(&token),
+        "identity": identity_of(identity_source),
         "public": view(&secret),
         "secret": secret,
         "desktop": false
@@ -1251,6 +1280,13 @@ fn handle(method: &str, params: Value) -> Result<Value> {
                 "label": "粘贴 access token（一次性）",
                 "prompts": [{ "key": "accessToken", "type": "text", "label": "access token", "secret": true }],
                 "instructions": "DevEco 凭据库里的 access；有效期约 30 分钟，过期后要重新粘贴。"
+            },
+            {
+                "methodIndex": 3,
+                "type": "api",
+                "label": "导入凭据文件",
+                "prompts": [{ "key": "credentialJson", "type": "text", "label": "凭据 JSON", "secret": true }],
+                "instructions": "选择或粘贴 DevEco 凭据文件：tools/decrypt-token.mjs --json 导出的明文 JSON，或 --bundle 导出的密文配置包都行；带 jwtToken 时自动续期。"
             }
         ] })),
         "admin.action" if params["action"] == "quota.sources" => Ok(json!([])),

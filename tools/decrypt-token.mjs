@@ -9,11 +9,12 @@
 //   node decrypt-token.mjs
 //   node decrypt-token.mjs --dir "%APPDATA%\Huawei\DevEcoStudio6.0\deveco-code\v1\config"
 //   node decrypt-token.mjs --json
+//   node decrypt-token.mjs --bundle [输出文件]   # 生成可导入 Agent2API 的密文配置包
 //
 // 没有 cryptography 依赖，直接用 Node 自带 crypto。
 
 import { createDecipheriv } from "node:crypto";
-import { readFileSync, existsSync, readdirSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -96,15 +97,46 @@ function findDefaultDir() {
 const args = process.argv.slice(2);
 let configDir = null;
 let asJson = false;
+let bundlePath = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--dir") configDir = args[++i];
   else if (args[i] === "--json") asJson = true;
-  else fail(`未知参数 ${args[i]}`);
+  else if (args[i] === "--bundle") {
+    const next = args[i + 1];
+    if (next && !next.startsWith("--")) {
+      bundlePath = next;
+      i++;
+    } else {
+      bundlePath = "deveco-credential.bundle.json";
+    }
+  } else fail(`未知参数 ${args[i]}`);
 }
 configDir ??= findDefaultDir();
 if (!configDir) fail("没找到 deveco-code/v1/config，请用 --dir 指定");
 
 const dek = loadDek(configDir);
+
+if (bundlePath) {
+  // 只搬运密文，不落明文：插件自己用 kek 解 DEK、再用 DEK 解令牌。
+  const bundle = {
+    format: "deveco-config-bundle",
+    version: 1,
+    createdAt: new Date().toISOString(),
+    kek: readFileSync(join(configDir, "keys", "kek-v1.bin")).toString("base64"),
+    dek: readJson(join(configDir, "token.dek")),
+  };
+  if (existsSync(join(configDir, "token.enc"))) {
+    bundle.token = readJson(join(configDir, "token.enc"));
+  }
+  if (existsSync(join(configDir, "auth.json"))) {
+    const auth = readJson(join(configDir, "auth.json"));
+    bundle.auth = auth.deveco ? { deveco: auth.deveco } : auth;
+  }
+  writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), "utf8");
+  console.log(`配置包已写入：${bundlePath}`);
+  console.log("在 Agent2API 里选「导入凭据文件」，挑这个 JSON 即可。");
+  process.exit(0);
+}
 
 let jwt = null;
 const tokenEncPath = join(configDir, "token.enc");
