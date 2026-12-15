@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.20-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.21-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -30,7 +30,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 
 ## 功能
 
-- **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段。
+- **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段；`Chat-Id` / `Session-Id` 按官方形态用 UUIDv4 去横线的 32 位 hex。
 - **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
 - **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
 - **登录**：华为账号网页登录（可粘贴回调地址）、**导入凭据文件**（明文 JSON / 密文配置包）、粘贴 JWT 自动续期、粘贴一次性 access。

@@ -576,7 +576,7 @@ fn reset_millis(text: &str) -> Option<i64> {
 /// 注意不能用 JWT 直接查：JWT 太长，网关会在 header 1000 字符处拒绝。
 fn usage_report() -> Result<Value> {
     let access = ensure(false)?;
-    let chat_id = random_hex(16)?;
+    let chat_id = uuid32_random()?;
     let headers = json!({
         "accept": "application/json",
         "content-type": "application/json",
@@ -734,9 +734,12 @@ fn forward(mut params: Value) -> Result<()> {
 
     // DevEco 把服务端轮次状态挂在 (Session-Id, Chat-Id) 上：同一会话要固定，
     // 否则每轮都像新开会话。用对话首条消息（含 system）算稳定摘要，限 32 字符。
-    let session_id = conversation_key(&body);
-    let chat_id = session_id.clone();
-    let task_id = random_hex(16).unwrap_or_else(|_| format!("{:x}", sdk::now()));
+    let conversation = conversation_key(&body);
+    // 官方是 UUIDv4 去掉横线（32 位 hex）：这里按同样的形态生成，
+    // 同一会话保持稳定，服务端才能续上轮次状态。
+    let session_id = uuid32_stable(&format!("session:{conversation}"));
+    let chat_id = uuid32_stable(&format!("chat:{conversation}"));
+    let task_id = uuid32_random().unwrap_or_else(|_| uuid32_stable(&format!("task:{conversation}:{}", sdk::now())));
     let mut headers = json!({
         "accept": "text/event-stream",
         "content-type": "application/json",
@@ -838,6 +841,33 @@ fn random_hex(length: usize) -> Result<String> {
         return Err(Error::http(503, "主程序随机数据长度无效"));
     }
     Ok(hex(&bytes))
+}
+
+/// 32 位 hex 的 UUIDv4（官方把横线去掉了）：版本位与变体位按 RFC 4122 置位。
+fn uuid32(bytes: &[u8]) -> String {
+    let mut raw = [0u8; 16];
+    let take = bytes.len().min(16);
+    raw[..take].copy_from_slice(&bytes[..take]);
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    hex(&raw)
+}
+
+/// 同一会话固定：把会话摘要塞进 UUIDv4 的位形态，看起来就是官方那种随机 UUID。
+fn uuid32_stable(seed: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(seed.as_bytes());
+    let digest = hasher.finalize();
+    uuid32(&digest)
+}
+
+fn uuid32_random() -> Result<String> {
+    let raw = sdk::host("random.bytes", json!({ "length": 16 }))?;
+    let bytes = base64_decode(raw.as_str().unwrap_or(""))?;
+    if bytes.len() != 16 {
+        return Err(Error::http(503, "主程序随机数据长度无效"));
+    }
+    Ok(uuid32(&bytes))
 }
 
 fn base64_decode(value: &str) -> Result<Vec<u8>> {
@@ -1361,10 +1391,20 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::reset_millis;
+    use super::{reset_millis, uuid32_stable};
 
     #[test]
     fn reset_time_converts_beijing_midnight() {
         assert_eq!(reset_millis("2026-12-14 00:00:00"), Some(1797177600000));
+    }
+
+    #[test]
+    fn conversation_ids_look_like_uuid_v4() {
+        let id = uuid32_stable("session:abc");
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
+        assert_eq!(&id[12..13], "4");
+        assert!(matches!(&id[16..17], "8" | "9" | "a" | "b"));
+        assert_eq!(id, uuid32_stable("session:abc"));
     }
 }
