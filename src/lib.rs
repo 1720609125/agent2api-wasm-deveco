@@ -210,17 +210,17 @@ fn metadata() -> Value {
             "env_credentials": false
         },
         "login_methods": [
-            { "kind": "browser", "button": "华为账号网页登录（URL 授权）",
+            { "kind": "browser", "button": "华为账号网页登录",
               "hint": "打开华为登录页；回跳地址收不到就把整条地址粘回来" },
             {
                 "kind": "token",
-                "label": "粘贴 DevEco 登录 JWT（可自动续期）",
+                "label": "粘贴 JwtToken",
                 "placeholder": "三段式 JWT，例如 eyJhbGciOi...",
                 "extra_fields": []
             },
             {
                 "kind": "token",
-                "label": "粘贴 access token（一次性，不续期）",
+                "label": "粘贴 AccessToken",
                 "placeholder": "Bearer 后面那串，例如 eyJhbGciOi...",
                 "extra_fields": []
             }
@@ -1291,7 +1291,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             {
                 "methodIndex": 0,
                 "type": "oauth",
-                "label": "华为账号网页登录（URL 授权）",
+                "label": "华为账号网页登录",
                 "browserMode": "choice", "manualCallback": true,
                 "callbackInput": "url", "validatesCallback": true,
                 "prompts": [],
@@ -1300,14 +1300,14 @@ fn handle(method: &str, params: Value) -> Result<Value> {
             {
                 "methodIndex": 1,
                 "type": "api",
-                "label": "粘贴 jwtToken（用本机助手生成，可自动续期）",
+                "label": "粘贴 JwtToken",
                 "prompts": [{ "key": "jwtToken", "type": "text", "label": "jwtToken", "secret": true }],
                 "instructions": "在 Windows 上跑 `node tools/login-helper.mjs`：浏览器登录华为账号后终端会打印 jwtToken，粘进来即可。之后插件用 jwToken/check 自动续 access。"
             },
             {
                 "methodIndex": 2,
                 "type": "api",
-                "label": "粘贴 access token（一次性）",
+                "label": "粘贴 AccessToken",
                 "prompts": [{ "key": "accessToken", "type": "text", "label": "access token", "secret": true }],
                 "instructions": "DevEco 凭据库里的 access；有效期约 30 分钟，过期后要重新粘贴。"
             },
