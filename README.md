@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.22-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.23-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -30,7 +30,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 
 ## 功能
 
-- **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段；`Chat-Id` / `Session-Id` 按官方形态用 UUIDv4 去横线的 32 位 hex。
+- **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段。按官方 0.2.6 实测对齐：`Session-Id` / `x-deveco-session` 用 `ses_` + 26 位（12 位 hex + 14 位 base62，同一对话稳定），`Chat-Id` 用 32 位无连字符 UUIDv4，`x-deveco-request` 每轮带 `msg_` + 26 位的用户消息 ID，`x-deveco-project` 带 40 位 hex 项目 ID。
 - **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
 - **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
 - **登录**：四个入口并排——华为账号网页登录、粘贴 JwtToken（自动续期）、粘贴 AccessToken（一次性）、导入凭据文件（明文 JSON / 密文配置包）。
@@ -108,19 +108,33 @@ node tools/decrypt-token.mjs --bundle deveco-credential.bundle.json
 
 ## 协议
 
+官方 DevEco Code TUI 0.2.6 实测抓包（2026-12-17，Windows，本地 MITM）：
+
 ```text
 POST https://cn.devecostudio.huawei.com/sse/codeGenie/maas/v2/chat/completions
 Authorization: Bearer <access>
+Chat-Id: <32 位无连字符 UUIDv4，同进程同会话复用>
 Content-Type: application/json
+Session-Id: ses_xxxxxxxxxxxxYYYYYYYYYYYYYY
+User-Agent: deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2
+X-DevEco-Improvement-Enabled: false
 lang: en
-Chat-Id / Session-Id / x-deveco-session / x-deveco-client: cli
-User-Agent: deveco/0.2.6
+x-deveco-client: cli
+x-deveco-project: <40 位 hex 项目 ID>
+x-deveco-request: msg_xxxxxxxxxxxxYYYYYYYYYYYYYY
+x-deveco-session: ses_xxxxxxxxxxxxYYYYYYYYYYYYYY
+Accept: */*
+
+{"model":"<id>","max_tokens":131072,"thinking":{"type":"enabled"},"reasoning_effort":"high","messages":[...],"stream":true,"stream_options":{...}}
 ```
 
 - 模型只放 body 的 `model` 字段，**路径不带模型段**；带 `/v2/<model>/...` 会 404。
+- 会话复用：`Session-Id`（= `x-deveco-session`）跨轮次、跨进程稳定；`Chat-Id` 是进程内按 sessionID 缓存的随机 UUIDv4，重启进程续聊同一 `Session-Id` 时会换新 `Chat-Id`；`x-deveco-request` 每轮是新的 `msg_` 消息 ID（不是 userId）。
+- 释放队列：`POST /sse/codeGenie/exitSessionQueue?modelId=<model>`，只带 `Authorization` / `Chat-Id` / `Content-Type` / `Session-Id` / `User-Agent: deveco/0.2.6`，body 为空。
 - 续期：`GET /authrouter/auth/api/jwToken/check`（头 `refresh`、`jwtToken`），POST 会 401 / `124002`。
-- 模型目录：`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`。
-- 额度：`POST /sse/codeGenie/queryUsageQuota`。
+- 模型目录：`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`，`Authorization: Bearer <access>`、`User-Agent: deveco/0.2.6`、`Accept: */*`。
+- 额度：`POST /sse/codeGenie/queryUsageQuota`，`Chat-Id` 每次都换新，`lang: en`，body `{}`。
+- 官方还有 `POST /codeGenie/cli/trace/upload`（`Authorization: <裸 access，无 Bearer>`、`deviceid`、`sender: deveco-code`），插件不上报。
 
 ## 编译
 

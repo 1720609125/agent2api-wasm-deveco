@@ -177,3 +177,77 @@ access= AES-256-GCM(auth.json.deveco.access 里的 ciphertext, dek, iv, authTag)
 `DeepSeek-V4.1-Flash-1017`、`GLM-5.3`、`Qwen3_5_397B_A17B_w8a8_single`。
 
 所以 0.0.9 = GET + 正确路径；URL 授权页那条链也应该能通了（同一个 GET 换票）。
+
+## 0.0.23：官方 TUI 0.2.6 实跑抓包（2026-12-17，Windows）
+
+在本地 Windows 装官方 `@deveco/deveco-code@0.2.6`，浏览器 OAuth 登录 + `deveco providers consent --accept` 后，
+用 `deveco run "..."` 真跑通对话（`deveco run` 直连时模型正常回复）。另起本地 Node MITM 代理
+（`HTTPS_PROXY=http://127.0.0.1:8899` + `NODE_EXTRA_CA_CERTS=<自签 CA>`）抓到完整请求。
+
+### 对话请求（`POST /sse/codeGenie/maas/v2/chat/completions`）
+
+实际发出的头（按抓包顺序，值已脱敏）：
+
+```text
+Authorization: Bearer <access>
+Chat-Id: 4959bbfb38c04a339ede0caeb3e59912
+Content-Type: application/json
+Session-Id: ses_d7ca73399ffeBfCdvVGtJZgXlG
+User-Agent: deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2
+X-DevEco-Improvement-Enabled: false
+lang: en
+x-deveco-client: cli
+x-deveco-project: 009cdd939f4332863c678965a2ca66c92a2f5fbe
+x-deveco-request: msg_28358d51e001p7wcJrAmAirAz4
+x-deveco-session: ses_d7ca73399ffeBfCdvVGtJZgXlG
+Connection: keep-alive
+Accept: */*
+Host: cn.devecostudio.huawei.com
+Accept-Encoding: gzip, deflate, br, zstd
+Content-Length: <n>
+```
+
+要点：
+
+- **没有 `Accept: text/event-stream`**，官方是 Bun fetch 默认的 `Accept: */*`。
+- **对话 UA 不是 `deveco/0.2.6`**，而是 `deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2`
+  （ai-sdk 在默认 UA 后追加；`runtime/bun/1.4.2` 是官方编译用 Bun 版本）。
+- **`x-deveco-request` 是用户消息 ID `msg_...`，不是 userId**（源码 `e.user.id` 里的 `user` 是 user message）。
+- **`x-deveco-project`** 是 40 位 hex（官方项目首次打开时生成并写入 db；不是目录 sha1）。
+- 会话/消息 ID 结构：前缀 + 12 位小写 hex + 14 位 base62，共 26 位（`ses_` / `msg_` 整个 ID 30 位）。
+  例：`ses_d7ca73399ffeBfCdvVGtJZgXlG`、`msg_28358d51e001p7wcJrAmAirAz4`。
+- `x-deveco-client: cli`（源码 `process.env.DEVECO_CLIENT ?? "cli"`）。
+
+### 对话复用（实测两轮 + 续聊）
+
+- 同一进程、同一会话里的两个请求（`small=true` 标题生成 + `small=false` 正式回答）：
+  同一个 `Session-Id`、同一个 `Chat-Id`（`4959bbfb…`），但各自有新的 `x-deveco-request: msg_…`。
+- 新起一个 `deveco run -s <同一 session>` 进程续聊：
+  `Session-Id` 不变（`ses_d7ca73399ffeBfCdvVGtJZgXlG`），`Chat-Id` 换成了新的随机 UUID
+  （`b41f5269e5b94c9784b7863268841e09`）。
+  → `Chat-Id` 是进程内按 sessionID 缓存的 `Map<sessionID, uuid>`（Vh），进程重启即换；`Session-Id` 才是持久的会话键。
+- 官方每轮请求体都是全量 `messages`（system prompt + 工具 + 历史），服务端靠 `Session-Id` 续状态。
+
+### 其他端点（抓包）
+
+- `exitSessionQueue`：`POST /sse/codeGenie/exitSessionQueue?modelId=DeepSeek-V4.1-Flash-1017`，
+  头只有 `Authorization` / `Chat-Id`（同会话） / `Content-Type` / `Session-Id` /
+  `User-Agent: deveco/0.2.6` / `Accept: */*`，body 为空（`Content-Length: 0`）；
+  没有 `x-deveco-session` / `x-deveco-task`。
+- `modelConfig`：`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`，头
+  `Authorization: Bearer <access>` / `Content-Type: application/json` / `User-Agent: deveco/0.2.6` / `Accept: */*`；
+  无 `lang`、无 `Chat-Id`。
+- `queryUsageQuota`（源码）：`Authorization` / `Content-Type: application/json` / `Chat-Id`（每次随机 UUID 去横线） / `lang: en`，
+  body `{}`，UA 走默认 `deveco/0.2.6`。
+- `trace/upload`：`POST /codeGenie/cli/trace/upload`，头
+  `Authorization: <裸 access，无 Bearer>` / `Content-Type` / `deviceid: <32 hex>` / `sender: deveco-code` / UA `deveco/0.2.6`，
+  body 是 `[{"action":"DevEcoCodeSession","detail":"<JSON 字符串>"}]`（插件不上报）。
+- 官方 0.2.6 启动时会先 `GET modelConfig`（models 目录），每个会话建 `session`（id `ses_…`）和 `message`（id `msg_…`）。
+
+### 0.0.23 的改动
+
+- `Session-Id` / `x-deveco-session` 从 32 位 hex UUID 改为官方 `ses_` + 26 位（同一对话稳定）。
+- `Chat-Id` 保持每对话稳定的 32 位 UUIDv4 去横线（官方为进程内随机缓存；插件无进程概念，保持稳定）。
+- `x-deveco-request` 从 JWT userId 改为每轮随机生成的 `msg_` + 26 位消息 ID。
+- 对话 `User-Agent` 改为 `deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2`；`Accept` 改为 `*/*`；加 `x-deveco-project`（固定 40 位 hex）。
+- `exitSessionQueue` 去掉 `x-deveco-session` / `x-deveco-task`，body 改空；`modelConfig` / `queryUsageQuota` 的 UA 统一为 `deveco/0.2.6`、`Accept: */*`。

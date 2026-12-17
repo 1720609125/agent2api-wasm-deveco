@@ -49,6 +49,10 @@ const UPSTREAM_MODELS: [(&str, &str); 3] = [
     ("Qwen3.5-397B-DevEco", "Qwen3_5_397B_A17B_w8a8_single"),
 ];
 const CHAT_UA: &str = "deveco/0.2.6";
+/// 官方 0.2.6 对话请求的 UA：ai-sdk 在 `deveco/0.2.6` 后追加 provider-utils / bun 版本（2026-12-17 实测抓包）。
+const CHAT_COMPLETIONS_UA: &str = "deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2";
+/// 官方会话 / 消息 ID 用的 base62 字母表（0-9A-Za-z）。
+const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const EXIT_QUEUE: &str = "https://cn.devecostudio.huawei.com/sse/codeGenie/exitSessionQueue";
 const MAX_ERROR_BYTES: usize = 256 * 1024;
 const MAX_MODEL_LEN: usize = 96;
@@ -90,8 +94,9 @@ fn default_models() -> Vec<Value> {
 fn fetch_models(access: &str) -> Result<(Vec<Value>, i64)> {
     let url = "https://cn.devecostudio.huawei.com/codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6";
     let headers = json!({
-        "accept": "application/json",
-        "user-agent": UA,
+        "accept": "*/*",
+        "content-type": "application/json",
+        "user-agent": CHAT_UA,
         "authorization": format!("Bearer {access}")
     });
     let response = http::open("GET", url, headers, None).map_err(transport)?;
@@ -578,7 +583,7 @@ fn usage_report() -> Result<Value> {
     let access = ensure(false)?;
     let chat_id = uuid32_random()?;
     let headers = json!({
-        "accept": "application/json",
+        "accept": "*/*",
         "content-type": "application/json",
         "authorization": format!("Bearer {access}"),
         "lang": "en",
@@ -705,17 +710,19 @@ fn conversation_key(body: &Value) -> String {
 }
 
 /// 释放这一轮占的上游队列槽；失败不影响已经发出的回复。
-fn exit_queue(model: &str, token: &str, session_id: &str, chat_id: &str, task_id: &str) {
+/// 官方 0.2.6 实测：`POST ?modelId=<model>`，头只带 Authorization / Chat-Id / Content-Type /
+/// Session-Id / UA / Accept，body 为空（没有 x-deveco-session / x-deveco-task）。
+fn exit_queue(model: &str, token: &str, session_id: &str, chat_id: &str) {
     let url = format!("{EXIT_QUEUE}?modelId={}", encode(model));
     let headers = json!({
+        "accept": "*/*",
         "content-type": "application/json",
         "authorization": format!("Bearer {token}"),
         "Session-Id": session_id,
         "Chat-Id": chat_id,
-        "x-deveco-session": session_id,
-        "x-deveco-task": task_id
+        "user-agent": CHAT_UA
     });
-    if let Ok(response) = http::open("POST", &url, headers, Some(&json!({}))) {
+    if let Ok(response) = http::open("POST", &url, headers, None) {
         let _ = response;
     }
 }
@@ -732,30 +739,27 @@ fn forward(mut params: Value) -> Result<()> {
 
     let token = ensure(false)?;
 
-    // DevEco 把服务端轮次状态挂在 (Session-Id, Chat-Id) 上：同一会话要固定，
-    // 否则每轮都像新开会话。用对话首条消息（含 system）算稳定摘要，限 32 字符。
+    // 官方 0.2.6 实测（2026-12-17 抓包）：Session-Id = x-deveco-session = `ses_` + 26 位，
+    // 跨轮次/跨进程稳定；Chat-Id 是 per-session 的 UUIDv4 去横线（同进程复用）；
+    // x-deveco-request 是这一轮用户消息的 `msg_` id（不是 userId）。
     let conversation = conversation_key(&body);
-    // 官方是 UUIDv4 去掉横线（32 位 hex）：这里按同样的形态生成，
-    // 同一会话保持稳定，服务端才能续上轮次状态。
-    let session_id = uuid32_stable(&format!("session:{conversation}"));
+    let session_id = session_id_for(&conversation);
     let chat_id = uuid32_stable(&format!("chat:{conversation}"));
-    let task_id = uuid32_random().unwrap_or_else(|_| uuid32_stable(&format!("task:{conversation}:{}", sdk::now())));
-    let mut headers = json!({
-        "accept": "text/event-stream",
+    let message_id = message_id_for(&conversation);
+    let headers = json!({
+        "accept": "*/*",
         "content-type": "application/json",
         "authorization": format!("Bearer {token}"),
-        "lang": "en",
         "Chat-Id": chat_id,
         "Session-Id": session_id,
-        "x-deveco-session": session_id,
+        "user-agent": CHAT_COMPLETIONS_UA,
+        "X-DevEco-Improvement-Enabled": "false",
+        "lang": "en",
         "x-deveco-client": "cli",
-        "user-agent": CHAT_UA,
-        "X-DevEco-Improvement-Enabled": "false"
+        "x-deveco-project": project_id(),
+        "x-deveco-request": message_id,
+        "x-deveco-session": session_id
     });
-    // 官方 TUI 会带账号的 user.id；取不到就不发，别塞假值。
-    if let Some(user_id) = jwt_field(&token, &["userId", "user_id", "uid", "sub"]) {
-        headers["x-deveco-request"] = json!(user_id);
-    }
 
     let url = format!("{MAAS}/chat/completions");
     let mut response = http::open("POST", &url, headers, Some(&body)).map_err(transport)?;
@@ -797,13 +801,13 @@ fn forward(mut params: Value) -> Result<()> {
             sdk::stream_bytes(format!("data: {event}\n\n").as_bytes())?;
         }
         if finished {
-            exit_queue(&model, &token, &session_id, &chat_id, &task_id);
+            exit_queue(&model, &token, &session_id, &chat_id);
             return Ok(());
         }
     }
     // 上游没给 [DONE] 也要给客户端一个正常收尾，否则部分客户端会一直等。
     sdk::stream_bytes(b"data: [DONE]\n\n")?;
-    exit_queue(&model, &token, &session_id, &chat_id, &task_id);
+    exit_queue(&model, &token, &session_id, &chat_id);
     Ok(())
 }
 
@@ -868,6 +872,42 @@ fn uuid32_random() -> Result<String> {
         return Err(Error::http(503, "主程序随机数据长度无效"));
     }
     Ok(uuid32(&bytes))
+}
+
+/// 官方 ID 形态：前缀 + 12 位小写 hex + 14 位 base62（`ses_` / `msg_` 后缀共 26 位）。
+fn deveco_suffix(bytes: &[u8]) -> String {
+    let mut raw = [0u8; 16];
+    for (index, slot) in raw.iter_mut().enumerate() {
+        *slot = bytes.get(index).copied().unwrap_or(0);
+    }
+    let mut out = hex(&raw[..6]);
+    for index in 0..14 {
+        let byte = raw[6 + (index % 10)];
+        out.push(BASE62[(byte as usize) % 62] as char);
+    }
+    out
+}
+
+/// 会话 ID：`ses_` + 26 位，同一对话稳定（官方跨轮次/跨进程复用同一个 Session-Id）。
+fn session_id_for(conversation: &str) -> String {
+    let digest = Sha256::digest(format!("session:{conversation}").as_bytes());
+    format!("ses_{}", deveco_suffix(&digest[..16]))
+}
+
+/// 每轮用户消息的 ID：`msg_` + 26 位，随机（官方 x-deveco-request 带的就是这个）。
+fn message_id_for(conversation: &str) -> String {
+    let bytes = sdk::host("random.bytes", json!({ "length": 16 }))
+        .ok()
+        .and_then(|raw| base64_decode(raw.as_str().unwrap_or("")).ok())
+        .filter(|bytes| bytes.len() == 16)
+        .unwrap_or_else(|| Sha256::digest(format!("msg:{conversation}:{}", sdk::now())).to_vec());
+    format!("msg_{}", deveco_suffix(&bytes[..16]))
+}
+
+/// 官方项目 ID：40 位 hex（项目首次打开时生成并持久化）。插件没有项目目录概念，用固定派生值。
+fn project_id() -> String {
+    let digest = Sha256::digest(b"agent2api-wasm-deveco:project");
+    hex(&digest[..20])
 }
 
 fn base64_decode(value: &str) -> Result<Vec<u8>> {
@@ -1032,19 +1072,6 @@ fn b64url_decode(value: &str) -> Option<Vec<u8>> {
 }
 
 /// 只看身份相关声明，用来判断这颗 JWT 是发给哪个客户端的。
-/// 从 JWT payload 里取一个字符串/数字字段（access 也可能是不透明串，取不到就 None）。
-fn jwt_field(jwt: &str, keys: &[&str]) -> Option<String> {
-    let payload = jwt.split('.').nth(1)?;
-    let bytes = b64url_decode(payload)?;
-    let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    keys.iter().find_map(|key| {
-        claims[*key]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| claims[*key].as_i64().map(|number| number.to_string()))
-    })
-}
-
 fn jwt_claims(jwt: &str) -> String {
     let payload = match jwt.split('.').nth(1) {
         Some(payload) => payload,
@@ -1391,7 +1418,33 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reset_millis, uuid32_stable};
+    use super::{conversation_key, project_id, reset_millis, session_id_for, uuid32_stable};
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn continuation_keeps_session_and_new_chat_gets_new_id() {
+        let turn1 = json!({"messages":[
+            {"role":"system","content":"sys"},
+            {"role":"user","content":"hi"}
+        ]});
+        let turn2 = json!({"messages":[
+            {"role":"system","content":"sys"},
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":"hello"},
+            {"role":"user","content":"again"}
+        ]});
+        let fresh = json!({"messages":[
+            {"role":"system","content":"sys"},
+            {"role":"user","content":"other"}
+        ]});
+        let sid1 = session_id_for(&conversation_key(&turn1));
+        let sid2 = session_id_for(&conversation_key(&turn2));
+        let sid3 = session_id_for(&conversation_key(&fresh));
+        assert_eq!(sid1, sid2);
+        assert_ne!(sid1, sid3);
+        assert_eq!(uuid32_stable(&format!("chat:{}", conversation_key(&turn1))),
+                   uuid32_stable(&format!("chat:{}", conversation_key(&turn2))));
+    }
 
     #[test]
     fn reset_time_converts_beijing_midnight() {
@@ -1399,12 +1452,33 @@ mod tests {
     }
 
     #[test]
-    fn conversation_ids_look_like_uuid_v4() {
-        let id = uuid32_stable("session:abc");
+    fn chat_ids_look_like_uuid_v4() {
+        let id = uuid32_stable("chat:abc");
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert_eq!(&id[12..13], "4");
         assert!(matches!(&id[16..17], "8" | "9" | "a" | "b"));
-        assert_eq!(id, uuid32_stable("session:abc"));
+        assert_eq!(id, uuid32_stable("chat:abc"));
+    }
+
+    #[test]
+    fn session_ids_match_official_shape() {
+        let id = session_id_for("abc");
+        assert!(id.starts_with("ses_"));
+        assert_eq!(id.len(), 30);
+        let suffix = &id[4..];
+        assert!(suffix[..12]
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()));
+        assert!(suffix[12..].chars().all(|ch| ch.is_ascii_alphanumeric()));
+        assert_eq!(id, session_id_for("abc"));
+        assert_ne!(id, session_id_for("other"));
+    }
+
+    #[test]
+    fn project_id_is_40_hex() {
+        let id = project_id();
+        assert_eq!(id.len(), 40);
+        assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
     }
 }
