@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.23-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.24-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -134,6 +134,7 @@ Accept: */*
 - 续期：`GET /authrouter/auth/api/jwToken/check`（头 `refresh`、`jwtToken`），POST 会 401 / `124002`。
 - 模型目录：`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`，`Authorization: Bearer <access>`、`User-Agent: deveco/0.2.6`、`Accept: */*`。
 - 额度：`POST /sse/codeGenie/queryUsageQuota`，`Chat-Id` 每次都换新，`lang: en`，body `{}`。
+- 错误分类：`classify` 严格返回 provider-protocol 的 `ErrorClass`（`token_expired` / `quota_limited` / `content_blocked` / `fatal` 四档）；401/403 触发刷新令牌重试，429 交给宿主冷却换号，上游错误原文与 `upstream_code` 原样透传。
 - 官方还有 `POST /codeGenie/cli/trace/upload`（`Authorization: <裸 access，无 Bearer>`、`deviceid`、`sender: deveco-code`），插件不上报。
 
 ## 编译
