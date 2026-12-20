@@ -251,3 +251,10 @@ Content-Length: <n>
 - `x-deveco-request` 从 JWT userId 改为每轮随机生成的 `msg_` + 26 位消息 ID。
 - 对话 `User-Agent` 改为 `deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2`；`Accept` 改为 `*/*`；加 `x-deveco-project`（固定 40 位 hex）。
 - `exitSessionQueue` 去掉 `x-deveco-session` / `x-deveco-task`，body 改空；`modelConfig` / `queryUsageQuota` 的 UA 统一为 `deveco/0.2.6`、`Accept: */*`。
+
+## 0.0.24：修复 classify 返回非法 ErrorClass（issue #4，2026-12-20）
+
+- 现象（issue #4）：上游非 2xx 时客户端只拿到 HTTP 502 `plugin_response_started`，提示 `插件返回的错误分类无法解析：unknown variant 'transient'`；401 报 `unknown variant 'auth'`、429 报 `'rate_limit'`。
+- 根因：`classify` 返回自定义 kind（`auth` / `rate_limit` / `unsupported` / `bad_request` / `transient` / `unknown`），而宿主把结果直接反序列化为 `provider-protocol` 的 `ErrorClass`——带 `#[serde(tag = "kind", rename_all = "snake_case")]` 的封闭枚举，只有 `quota_limited` / `token_expired` / `content_blocked` / `fatal` 四档。每次分类都会解析失败，宿主退化为 `Fatal` 并覆盖上游文案：401 不刷新令牌、429 不冷却换号。
+- 修复：`classify` 改为四档合法 `ErrorClass`——401/403 → `token_expired`；429 → `quota_limited`（带 `reset_at` / `upstream_code`）；内容策略命中 → `content_blocked`；其余 4xx/5xx → `fatal`（5xx 重试由宿主通用退避兜底）。`forward` 的 401/429 错误文案附带上游 snippet，并从上游 JSON 提取业务码写入 `Error.upstream_code`。
+- 补单测 `classify_emits_only_closed_error_class_kinds`，`cargo test --lib` 10 项全过。

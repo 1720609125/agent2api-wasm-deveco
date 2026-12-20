@@ -769,15 +769,28 @@ fn forward(mut params: Value) -> Result<()> {
         let bytes = response.bytes(MAX_ERROR_BYTES).map_err(transport)?;
         let text = String::from_utf8_lossy(&bytes);
         let snippet: String = text.chars().take(400).collect();
-        return Err(match status {
-            401 | 403 => Error::http(401, "DevEco Code 拒绝了令牌：请重新导入 JWT 或 access token")
-                .with_code("deveco_token_rejected"),
-            429 => Error::http(429, "DevEco Code 限流或额度已用尽，请稍后重试")
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let upstream_code = upstream_error_code(&parsed);
+        // 上游原始文案尽量带上：宿主 classify 会把这条 message 原样回给客户端。
+        let detail = if snippet.trim().is_empty() {
+            String::new()
+        } else {
+            format!("：{snippet}")
+        };
+        let mut failure = match status {
+            401 | 403 => Error::http(
+                401,
+                format!("DevEco Code 拒绝了令牌（HTTP {status}），请重新导入 JWT 或 access token{detail}"),
+            )
+            .with_code("deveco_token_rejected"),
+            429 => Error::http(429, format!("DevEco Code 限流或额度已用尽，请稍后重试{detail}"))
                 .with_code("deveco_quota_limited"),
-            451 => Error::http(451, format!("DevEco Code 在当前地区/合规状态下不可用：{snippet}"))
+            451 => Error::http(451, format!("DevEco Code 在当前地区/合规状态下不可用{detail}"))
                 .with_code("deveco_region_blocked"),
-            _ => Error::http(status, format!("DevEco Code 返回 HTTP {status}: {snippet}")),
-        });
+            _ => Error::http(status, format!("DevEco Code 返回 HTTP {status}{detail}")),
+        };
+        failure.upstream_code = upstream_code;
+        return Err(failure);
     }
 
     sdk::stream_head(200)?;
@@ -811,20 +824,86 @@ fn forward(mut params: Value) -> Result<()> {
     Ok(())
 }
 
+/// 从上游错误体里取业务码（`code` 数字或数字字符串 / `error.code`）。
+fn upstream_error_code(body: &Value) -> Option<i64> {
+    let candidates = [
+        &body["error"]["code"],
+        &body["upstreamCode"],
+        &body["code"],
+        &body["providerCode"],
+    ];
+    candidates.iter().find_map(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+    })
+}
+
+/// 内容策略拦截的弱识别：上游没有统一业务码，只能在文案上找典型措辞。
+fn content_blocked(message: &str, provider_code: Option<&str>) -> bool {
+    let text = message.to_ascii_lowercase();
+    let code = provider_code.unwrap_or("").to_ascii_lowercase();
+    code.contains("content_block")
+        || code.contains("content_policy")
+        || [
+            "content policy",
+            "content filter",
+            "content blocked",
+            "content moderation",
+            "sensitive content",
+            "inappropriate content",
+            "内容审核",
+            "内容违规",
+            "违规内容",
+            "敏感词",
+            "合规拦截",
+        ]
+        .iter()
+        .any(|keyword| text.contains(keyword))
+}
+
+/// 返回 provider-protocol 的 `ErrorClass`（封闭四档：quota_limited / token_expired /
+/// content_blocked / fatal）。宿主会把这个 JSON 直接反序列化成那个枚举；多写一个
+/// kind（如以前误用的 auth / rate_limit / transient）会让整次分类解析失败，宿主把
+/// 所有上游错误退化成 Fatal 并吞掉原始文案。
 fn classify(status: u16, body: &Value) -> Value {
     let message = body["error"]["message"]
         .as_str()
         .or_else(|| body["message"].as_str())
-        .unwrap_or("");
-    let kind = match status {
-        401 | 403 => "auth",
-        429 => "rate_limit",
-        451 => "unsupported",
-        400 | 422 => "bad_request",
-        500..=599 => "transient",
-        _ => "unknown",
-    };
-    json!({ "kind": kind, "status": status, "message": message })
+        .unwrap_or("")
+        .to_string();
+    let provider_code = body["providerCode"]
+        .as_str()
+        .or_else(|| body["error"]["code"].as_str());
+    let upstream_code = upstream_error_code(body);
+
+    if status == 401 || status == 403 {
+        return json!({ "kind": "token_expired", "message": message });
+    }
+    if status == 429 {
+        let reset_at = body["resetAt"]
+            .as_i64()
+            .or_else(|| body["reset_at"].as_i64());
+        return json!({
+            "kind": "quota_limited",
+            "status": status,
+            "message": message,
+            "reset_at": reset_at,
+            "upstream_code": upstream_code
+        });
+    }
+    // 451 / 4xx / 5xx 等在协议里没有更细的档位，统一 Fatal 原样透传；
+    // 5xx 的原地退避由宿主对 Fatal 的通用重试兜底负责。
+    let status = if (400..600).contains(&status) { status } else { 502 };
+    if content_blocked(&message, provider_code) {
+        return json!({
+            "kind": "content_blocked",
+            "status": status,
+            "message": message,
+            "upstream_code": upstream_code
+        });
+    }
+    json!({ "kind": "fatal", "status": status, "message": message, "upstream_code": upstream_code })
 }
 
 // ---------------------------------------------------------------- 网页登录
@@ -1418,7 +1497,7 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{conversation_key, project_id, reset_millis, session_id_for, uuid32_stable};
+    use super::{classify, conversation_key, project_id, reset_millis, session_id_for, uuid32_stable};
     use agent2api_wasm_sdk::json;
 
     #[test]
@@ -1480,5 +1559,34 @@ mod tests {
         let id = project_id();
         assert_eq!(id.len(), 40);
         assert!(id.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn classify_emits_only_closed_error_class_kinds() {
+        let token = classify(401, &json!({ "message": "token expired" }));
+        assert_eq!(token["kind"], "token_expired");
+        assert_eq!(token["message"], "token expired");
+
+        let quota = classify(
+            429,
+            &json!({ "message": "slow down", "upstreamCode": 4291200, "resetAt": 1900000000000i64 }),
+        );
+        assert_eq!(quota["kind"], "quota_limited");
+        assert_eq!(quota["status"], 429);
+        assert_eq!(quota["message"], "slow down");
+        assert_eq!(quota["reset_at"], 1900000000000i64);
+
+        let blocked = classify(400, &json!({ "message": "blocked by content policy" }));
+        assert_eq!(blocked["kind"], "content_blocked");
+        assert_eq!(blocked["status"], 400);
+
+        let transient = classify(503, &json!({ "message": "upstream down", "code": 503001 }));
+        assert_eq!(transient["kind"], "fatal");
+        assert_eq!(transient["status"], 503);
+        assert_eq!(transient["upstream_code"], 503001);
+
+        let unsupported = classify(451, &json!({ "message": "region blocked" }));
+        assert_eq!(unsupported["kind"], "fatal");
+        assert_eq!(unsupported["status"], 451);
     }
 }
