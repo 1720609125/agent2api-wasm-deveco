@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.24-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.25-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -31,6 +31,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 ## 功能
 
 - **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段。按官方 0.2.6 实测对齐：`Session-Id` / `x-deveco-session` 用 `ses_` + 26 位（12 位 hex + 14 位 base62，同一对话稳定），`Chat-Id` 用 32 位无连字符 UUIDv4，`x-deveco-request` 每轮带 `msg_` + 26 位的用户消息 ID，`x-deveco-project` 带 40 位 hex 项目 ID。
+- **官方 system 模板**：客户端发来的 `system` / `developer` 提示词全部丢弃，统一替换为 DevEco Code TUI 0.2.6（build agent）的静态官方模板：`You are DevEco Code...`（14454 字）+ `# ArkTS / ArkUI codegen rules`（13405 字），共 27860 字，SHA-256 `baee23faaaf2d235f48b273c209add644a040f5d1d25b64557309a62a3a0d092`。只保留客户端的 `user` / `assistant` / `tool` 消息与 `tools` 定义；`Session-Id` 按替换后的官方 system + 首条 user 计算，客户端提示词变化不会换会话。
 - **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
 - **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
 - **登录**：四个入口并排——华为账号网页登录、粘贴 JwtToken（自动续期）、粘贴 AccessToken（一次性）、导入凭据文件（明文 JSON / 密文配置包）。
@@ -129,6 +130,7 @@ Accept: */*
 ```
 
 - 模型只放 body 的 `model` 字段，**路径不带模型段**；带 `/v2/<model>/...` 会 404。
+- 官方 system：TUI 抓包 `messages[0]` 的 27860 字静态模板（`You are DevEco Code...` + `# ArkTS / ArkUI codegen rules`）逐字固定；其后由官方 TUI 运行时追加的模型行、`<env>`、`<available_skills>` 与 turn 标记属于本机环境信息，插件不伪造，只发送静态模板。宿主的 `system` / `developer` 消息不会被转发。
 - 会话复用：`Session-Id`（= `x-deveco-session`）跨轮次、跨进程稳定；`Chat-Id` 是进程内按 sessionID 缓存的随机 UUIDv4，重启进程续聊同一 `Session-Id` 时会换新 `Chat-Id`；`x-deveco-request` 每轮是新的 `msg_` 消息 ID（不是 userId）。
 - 释放队列：`POST /sse/codeGenie/exitSessionQueue?modelId=<model>`，只带 `Authorization` / `Chat-Id` / `Content-Type` / `Session-Id` / `User-Agent: deveco/0.2.6`，body 为空。
 - 续期：`GET /authrouter/auth/api/jwToken/check`（头 `refresh`、`jwtToken`），POST 会 401 / `124002`。
@@ -150,7 +152,9 @@ bash tools/build.sh
 
 | 文件 | 作用 |
 |---|---|
-| `src/lib.rs` | WASM 插件：manifest、登录、续期、模型目录、额度、SSE 透传 |
+| `src/lib.rs` | WASM 插件：manifest、登录、续期、模型目录、额度、系统提示词对齐、SSE 透传 |
+| `src/deveco_system.txt` | 官方 DevEco Code TUI 0.2.6 build agent 基础提示词（14454 字） |
+| `src/deveco_arkts_rules.txt` | 官方 ArkTS / ArkUI codegen rules（13405 字） |
 | `pack.json` / `wasm.json` | Agent2API 清单与能力声明 |
 | `assets/logo.png` | 官方 DevEco Code 图标 |
 | `tools/decrypt-token.mjs` | 解密官方 TUI 的 `token.enc` / `auth.json`；`--bundle` 生成可导入的密文配置包 |
