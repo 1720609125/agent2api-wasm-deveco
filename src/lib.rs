@@ -48,6 +48,16 @@ const UPSTREAM_MODELS: [(&str, &str); 3] = [
     ("DeepSeek-V4.1-Flash-DevEco", "DeepSeek-V4.1-Flash-1017"),
     ("Qwen3.5-397B-DevEco", "Qwen3_5_397B_A17B_w8a8_single"),
 ];
+/// 官方 DevEco Code TUI 0.2.6（build agent）的静态系统提示词：
+/// `You are DevEco Code...`（14454 字）+ `\n` + `# ArkTS / ArkUI codegen rules`（13405 字），
+/// 共 27860 字。2026-12-26 用本地模拟 provider 让官方 TUI 打出完整请求体核对：
+/// `messages[0].content` 的前 27860 字与本常量逐字一致，
+/// SHA-256 = baee23faaaf2d235f48b273c209add644a040f5d1d25b64557309a62a3a0d092。
+const OFFICIAL_SYSTEM_PROMPT: &str = concat!(
+    include_str!("deveco_system.txt"),
+    "\n",
+    include_str!("deveco_arkts_rules.txt")
+);
 const CHAT_UA: &str = "deveco/0.2.6";
 /// 官方 0.2.6 对话请求的 UA：ai-sdk 在 `deveco/0.2.6` 后追加 provider-utils / bun 版本（2026-12-17 实测抓包）。
 const CHAT_COMPLETIONS_UA: &str = "deveco/0.2.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.2";
@@ -690,7 +700,27 @@ fn usage_report() -> Result<Value> {
     Err(Error::http(502, "DevEco 额度接口没有启用的额度窗口").with_code("deveco_usage_empty"))
 }
 
-/// 稳定会话键：system + 第一条 user 文本，sha256 截 32 hex（网关限制 Session-Id ≤32）。
+/// 对齐官方 DevEco Code 的 `messages` 形态：上游请求只有一条官方 `system`，
+/// 其余是 user / assistant / tool。宿主的 system / developer 提示词（Claude Code、
+/// Codex、Cursor、DeepSeek Harness 等身份与工具说明）全部丢弃，统一换成官方静态模板；
+/// 只替换消息，不动 user / assistant / tool 与 tools 定义，保证宿主功能继续可用。
+fn align_official_messages(body: &mut Value) {
+    let Some(messages) = body["messages"].as_array() else {
+        return;
+    };
+    let mut aligned = Vec::with_capacity(messages.len() + 1);
+    aligned.push(json!({ "role": "system", "content": OFFICIAL_SYSTEM_PROMPT }));
+    for message in messages {
+        let role = message["role"].as_str().unwrap_or("");
+        if role == "system" || role == "developer" {
+            continue;
+        }
+        aligned.push(message.clone());
+    }
+    body["messages"] = Value::Array(aligned);
+}
+
+/// 稳定会话键：对齐后的官方 system + 第一条 user 文本，sha256 截 32 hex（网关限制 Session-Id ≤32）。
 fn conversation_key(body: &Value) -> String {
     let mut hasher = Sha256::new();
     if let Some(system) = body["messages"]
@@ -736,6 +766,9 @@ fn forward(mut params: Value) -> Result<()> {
     let mut body = input;
     // 上游有 no-stream 变体，但测试版只做 SSE：统一要求流式，再把事件原样转发。
     body["stream"] = json!(true);
+    // 先把宿主的 system / developer 全部换成官方 DevEco Code 静态模板，再算会话键；
+    // 这样同一对话不会因宿主 system prompt 变化而换 Session-Id。
+    align_official_messages(&mut body);
 
     let token = ensure(false)?;
 
@@ -1497,8 +1530,60 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, conversation_key, project_id, reset_millis, session_id_for, uuid32_stable};
+    use super::{
+        align_official_messages, classify, conversation_key, hex, project_id, reset_millis,
+        session_id_for, uuid32_stable, OFFICIAL_SYSTEM_PROMPT,
+    };
     use agent2api_wasm_sdk::json;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn official_system_prompt_matches_deveco_tui_0_2_6() {
+        assert_eq!(OFFICIAL_SYSTEM_PROMPT.chars().count(), 27860);
+        assert!(OFFICIAL_SYSTEM_PROMPT.starts_with("You are DevEco Code, an interactive CLI tool"));
+        assert!(OFFICIAL_SYSTEM_PROMPT.contains("\n# ArkTS / ArkUI codegen rules\n"));
+        let digest = Sha256::digest(OFFICIAL_SYSTEM_PROMPT.as_bytes());
+        assert_eq!(
+            hex(&digest),
+            "baee23faaaf2d235f48b273c209add644a040f5d1d25b64557309a62a3a0d092"
+        );
+    }
+
+    #[test]
+    fn host_systems_are_replaced_by_official_template() {
+        let mut body = json!({"messages":[
+            {"role":"system","content":"You are Claude Code."},
+            {"role":"developer","content":"host developer prompt"},
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":"hello"},
+            {"role":"tool","content":"ok"},
+            {"role":"user","content":"again"}
+        ]});
+        align_official_messages(&mut body);
+        assert_eq!(body["messages"].as_array().map(|messages| messages.len()), Some(5));
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][0]["content"], OFFICIAL_SYSTEM_PROMPT);
+        assert_eq!(body["messages"][1]["role"], "user");
+        assert_eq!(body["messages"][1]["content"], "hi");
+        assert_eq!(body["messages"][2]["role"], "assistant");
+        assert_eq!(body["messages"][3]["role"], "tool");
+        assert_eq!(body["messages"][4]["content"], "again");
+    }
+
+    #[test]
+    fn conversation_key_is_stable_across_host_system_prompts() {
+        let mut claude = json!({"messages":[
+            {"role":"system","content":"You are Claude Code."},
+            {"role":"user","content":"hi"}
+        ]});
+        let mut codex = json!({"messages":[
+            {"role":"developer","content":"You are Codex."},
+            {"role":"user","content":"hi"}
+        ]});
+        align_official_messages(&mut claude);
+        align_official_messages(&mut codex);
+        assert_eq!(conversation_key(&claude), conversation_key(&codex));
+    }
 
     #[test]
     fn continuation_keeps_session_and_new_chat_gets_new_id() {
