@@ -258,3 +258,20 @@ Content-Length: <n>
 - 根因：`classify` 返回自定义 kind（`auth` / `rate_limit` / `unsupported` / `bad_request` / `transient` / `unknown`），而宿主把结果直接反序列化为 `provider-protocol` 的 `ErrorClass`——带 `#[serde(tag = "kind", rename_all = "snake_case")]` 的封闭枚举，只有 `quota_limited` / `token_expired` / `content_blocked` / `fatal` 四档。每次分类都会解析失败，宿主退化为 `Fatal` 并覆盖上游文案：401 不刷新令牌、429 不冷却换号。
 - 修复：`classify` 改为四档合法 `ErrorClass`——401/403 → `token_expired`；429 → `quota_limited`（带 `reset_at` / `upstream_code`）；内容策略命中 → `content_blocked`；其余 4xx/5xx → `fatal`（5xx 重试由宿主通用退避兜底）。`forward` 的 401/429 错误文案附带上游 snippet，并从上游 JSON 提取业务码写入 `Error.upstream_code`。
 - 补单测 `classify_emits_only_closed_error_class_kinds`，`cargo test --lib` 10 项全过。
+
+## 0.0.25：对齐官方 0.2.6 system 提示词（2026-12-26）
+
+- 此前插件原样透传宿主的 `messages`，上游能看到 Claude Code / Codex / Cursor / DeepSeek Harness 等第三方 system prompt。
+- 从 Windows 版 `@deveco/deveco-code@0.2.6` 的 `deveco.exe` 里提取到 build agent 的官方系统提示词（UTF-16LE 常量）：
+  - `You are DevEco Code, an interactive CLI tool...`，14454 字；
+  - `# ArkTS / ArkUI codegen rules`，13405 字；
+  - 两者以 `\n` 拼接，共 27860 字，SHA-256 `baee23faaaf2d235f48b273c209add644a040f5d1d25b64557309a62a3a0d092`。
+- 验证方式：在 Windows 上给官方 TUI 配一个本机 `mock/test` provider（`deveco.jsonc` + 本地 HTTP mock 服务，不碰华为登录），运行 `deveco run -m mock/test "回复数字1"`，抓到完整请求体：
+  - `messages[0]` 为 `system`，总长 31741 字；
+  - 前 27860 字与上面两段拼接逐字一致（哈希相同）；
+  - 27860 字之后是官方 TUI 运行时追加的 `You are powered by the model named test...`、`<env>`（工作目录 / git / Platform: win32 / 日期）、`<available_skills>`（5 个本机技能）和 turn 标记说明；
+  - 第二个对话 body 总长 60315 字，含 16 个 tools；用户消息尾部带本轮 `[turn_xxxxxx]` 标记。
+- 插件实现：`OFFICIAL_SYSTEM_PROMPT` 常量内嵌 27860 字静态模板；`align_official_messages` 删除客户端所有 `system` / `developer` 消息，在 `messages[0]` 写入唯一一条官方 `system`，保留 `user` / `assistant` / `tool` 与 `tools` 定义。
+- 会话键改为在替换之后计算：同一对话即使来自不同宿主、宿主 system prompt 变化，也保持同一个 `Session-Id`；替换前升级的旧对话会换一次新 `Session-Id`。
+- 不伪造官方动态段（模型行 / `<env>` / `<available_skills>` / turn 标记）：这些是官方 TUI 读取本机后生成的，插件没有等价环境，伪造反而会与真实设备画像冲突。
+- 补单测 `official_system_prompt_matches_deveco_tui_0_2_6`、`host_systems_are_replaced_by_official_template`、`conversation_key_is_stable_across_host_system_prompts`，`cargo test --lib` 13 项全过。
